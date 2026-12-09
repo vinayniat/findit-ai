@@ -50,7 +50,13 @@ export const api = {
   me: () => request('/auth/me'),
 
   // Items
-  analyzeImages: (formData) => request('/items/analyze-image', { method: 'POST', body: formData }),
+  getCloudinarySignature: (folder) =>
+    request('/items/upload-signature', { method: 'POST', body: JSON.stringify({ folder }) }),
+  analyzeImages: (payload) =>
+    request('/items/analyze-image', {
+      method: 'POST',
+      body: payload instanceof FormData ? payload : JSON.stringify(payload),
+    }),
   createLostItem: (formData) => request('/items/lost', { method: 'POST', body: formData }),
   createFoundItem: (formData) => request('/items/found', { method: 'POST', body: formData }),
   browseItems: (params = {}) => {

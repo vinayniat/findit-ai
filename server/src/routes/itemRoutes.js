@@ -5,6 +5,7 @@ import {
   browseItems,
   createFoundItem,
   createLostItem,
+  getCloudinaryUploadSignature,
   getItemByReportId,
   getMyItems,
   uploadItemImages,
@@ -24,6 +25,7 @@ const router = Router();
 
 router.get('/browse', optionalAuth, browseItems);
 router.get('/mine', requireAuth, getMyItems);
+router.post('/upload-signature', requireAuth, getCloudinaryUploadSignature);
 router.post('/upload', requireAuth, ...createImageUploadMiddleware('images', 4), uploadItemImages);
 router.post('/analyze-image', requireAuth, aiLimiter, ...createImageUploadMiddleware('images', 4), analyzeItemImages);
 router.post('/lost', requireAuth, ...createImageUploadMiddleware('images', 4), createLostItem);

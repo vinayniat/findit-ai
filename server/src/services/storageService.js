@@ -6,7 +6,10 @@ import { isCloudinaryConfigured, uploadBufferToCloudinary } from '../config/clou
 import { isFirebaseStorageEnabled, uploadBufferToFirebaseStorage } from '../config/firebase.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-export const LOCAL_UPLOADS_DIR = path.resolve(__dirname, '../../uploads');
+export const LOCAL_UPLOADS_DIR =
+  process.env.VERCEL === '1' || Boolean(process.env.VERCEL_ENV)
+    ? '/tmp/findit-uploads'
+    : path.resolve(__dirname, '../../uploads');
 
 export async function saveUploadedImages(files = [], folder = 'items', uploadedBy = undefined) {
   if (!Array.isArray(files) || files.length === 0) {

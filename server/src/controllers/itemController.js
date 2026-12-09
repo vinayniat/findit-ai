@@ -1,11 +1,74 @@
 import { z } from 'zod';
 import { runImageDetective } from '../agents/imageDetective.js';
 import { executeItemSubmissionWorkflow } from '../agents/orchestrator.js';
+import { generateCloudinaryUploadSignature } from '../config/cloudinary.js';
 import { FOUND_ITEM_STATUSES, ITEM_CATEGORIES } from '../config/env.js';
+import { ALLOWED_IMAGE_MIME_TYPES, MAX_IMAGES_PER_REPORT, MAX_IMAGE_SIZE_BYTES } from '../middleware/upload.js';
 import { FoundItem } from '../models/FoundItem.js';
 import { LostItem } from '../models/LostItem.js';
 import { saveUploadedImages } from '../services/storageService.js';
 import { generateShortId } from '../utils/ids.js';
+
+const preUploadedImageSchema = z.object({
+  url: z
+    .string()
+    .url()
+    .refine((u) => u.startsWith('https://res.cloudinary.com/'), 'Invalid Cloudinary image URL'),
+  publicId: z.string().trim().min(3).max(240),
+  mimeType: z.enum(ALLOWED_IMAGE_MIME_TYPES).default('image/jpeg'),
+  size: z.number().int().min(1).max(MAX_IMAGE_SIZE_BYTES).optional().default(0),
+});
+
+function parsePreUploadedImages(raw, userId) {
+  if (!raw) return [];
+  let list;
+  try {
+    list = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  } catch {
+    throw Object.assign(new Error('Invalid preUploadedImages JSON format.'), { statusCode: 400 });
+  }
+  const parsed = z.array(preUploadedImageSchema).max(MAX_IMAGES_PER_REPORT).safeParse(list);
+  if (!parsed.success) {
+    throw Object.assign(new Error('Invalid pre-uploaded image metadata.'), { statusCode: 400 });
+  }
+  return parsed.data.map((img) => ({
+    url: img.url,
+    publicId: img.publicId,
+    storagePath: img.publicId,
+    mimeType: img.mimeType,
+    size: img.size,
+    provider: 'cloudinary',
+    uploadedBy: userId,
+    isPublic: true,
+  }));
+}
+
+/**
+ * Fetches a lightweight resized copy of a verified Cloudinary image URL for Gemini Vision
+ * when the browser uploaded directly to Cloudinary (bypassing Vercel's 4.5 MB limit).
+ */
+async function fetchResizedImageBuffersFromUrls(images = []) {
+  const buffers = [];
+  for (const img of images.slice(0, 2)) {
+    if (!img?.url?.startsWith('https://res.cloudinary.com/')) continue;
+    try {
+      const optimizedUrl = img.url.includes('/image/upload/')
+        ? img.url.replace('/image/upload/', '/image/upload/w_1024,c_limit,q_auto:good,f_jpg/')
+        : img.url;
+      const resp = await fetch(optimizedUrl, { signal: AbortSignal.timeout(5000) });
+      if (!resp.ok) continue;
+      const arr = await resp.arrayBuffer();
+      buffers.push({
+        base64: Buffer.from(arr).toString('base64'),
+        mimeType: 'image/jpeg',
+        originalname: `${img.publicId || 'image'}.jpg`,
+      });
+    } catch {
+      // Non-fatal: Image Detective falls back cleanly if Cloudinary fetch times out
+    }
+  }
+  return buffers;
+}
 
 const lostItemSchema = z.object({
   itemName: z.string().trim().min(2, 'Item name is required').max(120),
@@ -16,6 +79,7 @@ const lostItemSchema = z.object({
   distinctiveCharacteristics: z.string().trim().min(3, 'Distinctive characteristics are required').max(1000),
   additionalInfo: z.string().trim().max(1000).optional(),
   aiAnalysisOverride: z.string().optional(),
+  preUploadedImages: z.union([z.string(), z.array(z.any())]).optional(),
 });
 
 const foundItemSchema = z.object({
@@ -31,6 +95,7 @@ const foundItemSchema = z.object({
   contents: z.string().trim().max(500).optional(),
   currentItemStatus: z.enum(FOUND_ITEM_STATUSES).default('With Finder'),
   aiAnalysisOverride: z.string().optional(),
+  preUploadedImages: z.union([z.string(), z.array(z.any())]).optional(),
 });
 
 function parseAiAnalysisOverride(raw) {
@@ -51,6 +116,16 @@ function parseAiAnalysisOverride(raw) {
     };
   } catch {
     return null;
+  }
+}
+
+export function getCloudinaryUploadSignature(req, res, next) {
+  try {
+    const folder = req.body?.folder === 'found-items' ? 'found-items' : 'lost-items';
+    const payload = generateCloudinaryUploadSignature({ folder });
+    return res.json(payload);
+  } catch (err) {
+    return next(err);
   }
 }
 
@@ -76,16 +151,21 @@ export async function uploadItemImages(req, res, next) {
 export async function analyzeItemImages(req, res, next) {
   try {
     const files = req.files || [];
-    if (files.length === 0) {
+    const preUploaded = parsePreUploadedImages(req.body?.preUploadedImages, req.user._id);
+
+    if (files.length === 0 && preUploaded.length === 0) {
       return res.status(400).json({ error: 'Please upload at least one image to analyze.' });
     }
 
     const hintText = String(req.body.hintText || '').slice(0, 500);
-    const imageBuffers = files.map((f) => ({
-      base64: f.buffer.toString('base64'),
-      mimeType: f.mimetype,
-      originalname: f.originalname,
-    }));
+    const imageBuffers =
+      files.length > 0
+        ? files.map((f) => ({
+            base64: f.buffer.toString('base64'),
+            mimeType: f.mimetype,
+            originalname: f.originalname,
+          }))
+        : await fetchResizedImageBuffersFromUrls(preUploaded);
 
     const result = await runImageDetective({ images: imageBuffers, hintText });
     return res.json({
@@ -106,7 +186,11 @@ export async function createLostItem(req, res, next) {
     }
 
     const files = req.files || [];
-    const uploadedImages = await saveUploadedImages(files, 'lost-items', req.user._id);
+    const preUploaded = parsePreUploadedImages(parsed.data.preUploadedImages, req.user._id);
+    const uploadedImages =
+      files.length > 0
+        ? await saveUploadedImages(files, 'lost-items', req.user._id)
+        : preUploaded;
     const overrideAnalysis = parseAiAnalysisOverride(parsed.data.aiAnalysisOverride);
 
     const lostItem = await LostItem.create({
@@ -123,11 +207,14 @@ export async function createLostItem(req, res, next) {
       ...(overrideAnalysis ? { aiAnalysis: overrideAnalysis } : {}),
     });
 
-    const imageBuffers = files.map((f) => ({
-      base64: f.buffer.toString('base64'),
-      mimeType: f.mimetype,
-      originalname: f.originalname,
-    }));
+    const imageBuffers =
+      files.length > 0
+        ? files.map((f) => ({
+            base64: f.buffer.toString('base64'),
+            mimeType: f.mimetype,
+            originalname: f.originalname,
+          }))
+        : await fetchResizedImageBuffersFromUrls(preUploaded);
 
     const workflow = await executeItemSubmissionWorkflow({
       sourceType: 'lost',
@@ -158,7 +245,11 @@ export async function createFoundItem(req, res, next) {
     }
 
     const files = req.files || [];
-    const uploadedImages = await saveUploadedImages(files, 'found-items', req.user._id);
+    const preUploaded = parsePreUploadedImages(parsed.data.preUploadedImages, req.user._id);
+    const uploadedImages =
+      files.length > 0
+        ? await saveUploadedImages(files, 'found-items', req.user._id)
+        : preUploaded;
     const overrideAnalysis = parseAiAnalysisOverride(parsed.data.aiAnalysisOverride);
 
     const foundItem = await FoundItem.create({
@@ -181,11 +272,14 @@ export async function createFoundItem(req, res, next) {
       ...(overrideAnalysis ? { aiAnalysis: overrideAnalysis } : {}),
     });
 
-    const imageBuffers = files.map((f) => ({
-      base64: f.buffer.toString('base64'),
-      mimeType: f.mimetype,
-      originalname: f.originalname,
-    }));
+    const imageBuffers =
+      files.length > 0
+        ? files.map((f) => ({
+            base64: f.buffer.toString('base64'),
+            mimeType: f.mimetype,
+            originalname: f.originalname,
+          }))
+        : await fetchResizedImageBuffersFromUrls(preUploaded);
 
     const workflow = await executeItemSubmissionWorkflow({
       sourceType: 'found',

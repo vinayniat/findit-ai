@@ -321,81 +321,93 @@ export async function runMatchingDetective({ sourceType, item, weights, minScore
       ? await FoundItem.find({ status: { $in: ['Available', 'Match Found'] } }).select('+embedding')
       : await LostItem.find({ status: { $in: ['Active', 'Match Found'] } }).select('+embedding');
 
-  const createdOrUpdatedMatches = [];
-  let anyGeminiUsed = false;
-
+  const scoredCandidates = [];
   for (const candidate of candidates) {
     const lostItem = sourceType === 'lost' ? item : candidate;
     const foundItem = sourceType === 'found' ? item : candidate;
-
-    // Avoid self-matching same user if both exist in testing unless different reports
     const baseResult = computeDeterministicMatch(lostItem, foundItem, normalizedWeights);
-    if (baseResult.confidenceScore < minScore) {
-      continue;
+    if (baseResult.confidenceScore >= minScore) {
+      scoredCandidates.push({ lostItem, foundItem, baseResult });
     }
+  }
 
-    let finalResult = { ...baseResult, isFallback: true };
+  scoredCandidates.sort((a, b) => b.baseResult.confidenceScore - a.baseResult.confidenceScore);
 
-    // Enhance top candidates with Gemini semantic comparison (never passing privateDetails)
-    if (env.geminiApiKey && baseResult.confidenceScore >= 40) {
-      const prompt = [
-        'Compare this Lost Item report and public Found Item report.',
-        'Do NOT assume ownership is confirmed; highlight observable similarities, discrepancies, and what should be verified.',
-        '',
-        `LOST ITEM: ${lostItem.itemName} (${lostItem.category})`,
-        `Description: ${lostItem.description}`,
-        `Location: ${lostItem.location} | Last Seen: ${new Date(lostItem.lastSeenAt).toISOString()}`,
-        `Distinctive: ${lostItem.distinctiveCharacteristics}`,
-        `AI Visual Summary: ${JSON.stringify(lostItem.aiAnalysis || {})}`,
-        '',
-        `FOUND ITEM: ${foundItem.itemName} (${foundItem.category})`,
-        `Description: ${foundItem.description}`,
-        `Location: ${foundItem.location} | Found At: ${new Date(foundItem.foundAt).toISOString()}`,
-        `Public Characteristics: ${foundItem.distinctiveCharacteristics}`,
-        `AI Visual Summary: ${JSON.stringify(foundItem.aiAnalysis || {})}`,
-      ].join('\n');
+  const MAX_GEMINI_CANDIDATES = 3;
+  let anyGeminiUsed = false;
 
-      const geminiRes = await generateStructuredJson({
-        model: env.geminiTextModel,
-        systemInstruction:
-          'You are Agent 2 (Matching Detective) for FindIt AI. Evaluate semantic similarity objectively without claiming confirmed ownership.',
-        input: prompt,
-        schema: MATCH_EXPLANATION_SCHEMA,
-      });
+  const evaluatedResults = await Promise.all(
+    scoredCandidates.map(async ({ lostItem, foundItem, baseResult }, idx) => {
+      let finalResult = { ...baseResult, isFallback: true };
 
-      if (geminiRes.ok && geminiRes.data) {
-        anyGeminiUsed = true;
-        const aiSemScore = Math.max(0, Math.min(100, Math.round(geminiRes.data.semanticAlignmentAdjustment)));
-        const blendedDesc = Math.round(baseResult.breakdown.descriptionSimilarity * 0.4 + aiSemScore * 0.6);
-        const updatedBreakdown = { ...baseResult.breakdown, descriptionSimilarity: blendedDesc };
-        const blendedTotal = Math.max(
-          0,
-          Math.min(
-            100,
-            Math.round(
-              updatedBreakdown.imageSimilarity * normalizedWeights.imageSimilarity +
-                updatedBreakdown.descriptionSimilarity * normalizedWeights.descriptionSimilarity +
-                updatedBreakdown.categorySimilarity * normalizedWeights.categorySimilarity +
-                updatedBreakdown.locationProximity * normalizedWeights.locationProximity +
-                updatedBreakdown.timestampCompatibility * normalizedWeights.timestampCompatibility +
-                updatedBreakdown.distinctiveCharacteristics * normalizedWeights.distinctiveCharacteristics
+      // Enhance top 3 qualifying candidates concurrently with Gemini semantic comparison
+      if (env.geminiApiKey && idx < MAX_GEMINI_CANDIDATES && baseResult.confidenceScore >= 40) {
+        const prompt = [
+          'Compare this Lost Item report and public Found Item report.',
+          'Do NOT assume ownership is confirmed; highlight observable similarities, discrepancies, and what should be verified.',
+          '',
+          `LOST ITEM: ${lostItem.itemName} (${lostItem.category})`,
+          `Description: ${lostItem.description}`,
+          `Location: ${lostItem.location} | Last Seen: ${new Date(lostItem.lastSeenAt).toISOString()}`,
+          `Distinctive: ${lostItem.distinctiveCharacteristics}`,
+          `AI Visual Summary: ${JSON.stringify(lostItem.aiAnalysis || {})}`,
+          '',
+          `FOUND ITEM: ${foundItem.itemName} (${foundItem.category})`,
+          `Description: ${foundItem.description}`,
+          `Location: ${foundItem.location} | Found At: ${new Date(foundItem.foundAt).toISOString()}`,
+          `Public Characteristics: ${foundItem.distinctiveCharacteristics}`,
+          `AI Visual Summary: ${JSON.stringify(foundItem.aiAnalysis || {})}`,
+        ].join('\n');
+
+        const geminiRes = await generateStructuredJson({
+          model: env.geminiTextModel,
+          systemInstruction:
+            'You are Agent 2 (Matching Detective) for FindIt AI. Evaluate semantic similarity objectively without claiming confirmed ownership.',
+          input: prompt,
+          schema: MATCH_EXPLANATION_SCHEMA,
+          timeoutMs: 8000,
+        });
+
+        if (geminiRes.ok && geminiRes.data) {
+          anyGeminiUsed = true;
+          const aiSemScore = Math.max(0, Math.min(100, Math.round(geminiRes.data.semanticAlignmentAdjustment)));
+          const blendedDesc = Math.round(baseResult.breakdown.descriptionSimilarity * 0.4 + aiSemScore * 0.6);
+          const updatedBreakdown = { ...baseResult.breakdown, descriptionSimilarity: blendedDesc };
+          const blendedTotal = Math.max(
+            0,
+            Math.min(
+              100,
+              Math.round(
+                updatedBreakdown.imageSimilarity * normalizedWeights.imageSimilarity +
+                  updatedBreakdown.descriptionSimilarity * normalizedWeights.descriptionSimilarity +
+                  updatedBreakdown.categorySimilarity * normalizedWeights.categorySimilarity +
+                  updatedBreakdown.locationProximity * normalizedWeights.locationProximity +
+                  updatedBreakdown.timestampCompatibility * normalizedWeights.timestampCompatibility +
+                  updatedBreakdown.distinctiveCharacteristics * normalizedWeights.distinctiveCharacteristics
+              )
             )
-          )
-        );
+          );
 
-        finalResult = {
-          confidenceScore: blendedTotal,
-          classification: classifyConfidence(blendedTotal),
-          breakdown: updatedBreakdown,
-          weightsUsed: normalizedWeights,
-          matchingCharacteristics: geminiRes.data.matchingCharacteristics?.slice(0, 6) || baseResult.matchingCharacteristics,
-          differences: geminiRes.data.differences?.slice(0, 6) || baseResult.differences,
-          explanation: geminiRes.data.explanation || baseResult.explanation,
-          isFallback: false,
-        };
+          finalResult = {
+            confidenceScore: blendedTotal,
+            classification: classifyConfidence(blendedTotal),
+            breakdown: updatedBreakdown,
+            weightsUsed: normalizedWeights,
+            matchingCharacteristics:
+              geminiRes.data.matchingCharacteristics?.slice(0, 6) || baseResult.matchingCharacteristics,
+            differences: geminiRes.data.differences?.slice(0, 6) || baseResult.differences,
+            explanation: geminiRes.data.explanation || baseResult.explanation,
+            isFallback: false,
+          };
+        }
       }
-    }
 
+      return { lostItem, foundItem, finalResult };
+    })
+  );
+
+  const createdOrUpdatedMatches = [];
+  for (const { lostItem, foundItem, finalResult } of evaluatedResults) {
     const existing = await Match.findOne({ lostItem: lostItem._id, foundItem: foundItem._id });
     let matchDoc;
     if (existing) {

@@ -15,27 +15,55 @@ export function isGeminiConfigured() {
   return Boolean(env.geminiApiKey);
 }
 
+export async function withTimeout(promise, timeoutMs, label) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+        if (typeof timer.unref === 'function') timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /**
- * Generates structured JSON using Gemini Interactions API (gemini-4-hydrogen).
+ * Generates structured JSON using Gemini Interactions API (gemini-4-hydrogen)
+ * with timeout protection so serverless requests never hang.
  */
-export async function generateStructuredJson({ systemInstruction, input, schema, model = env.geminiTextModel }) {
+export async function generateStructuredJson({
+  systemInstruction,
+  input,
+  schema,
+  model = env.geminiTextModel,
+  timeoutMs = 10000,
+}) {
   const ai = getClient();
   if (!ai) {
     return { ok: false, reason: 'GEMINI_API_KEY_NOT_CONFIGURED' };
   }
 
   try {
-    const interaction = await ai.interactions.create({
-      model,
-      system_instruction: systemInstruction,
-      input,
-      store: false,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema,
-      },
-    });
+    const interaction = await withTimeout(
+      ai.interactions.create({
+        model,
+        system_instruction: systemInstruction,
+        input,
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema,
+        },
+      }),
+      timeoutMs,
+      'Gemini structured JSON request'
+    );
 
     const rawText = interaction.output_text || '';
     const parsed = JSON.parse(rawText);
@@ -54,9 +82,9 @@ export async function generateStructuredJson({ systemInstruction, input, schema,
 }
 
 /**
- * Generates multimodal or text embeddings via gemini-embedding-2.
+ * Generates multimodal or text embeddings via gemini-embedding-2 with timeout protection.
  */
-export async function generateEmbedding({ text = '', images = [] }) {
+export async function generateEmbedding({ text = '', images = [], timeoutMs = 7000 }) {
   const ai = getClient();
   if (!ai) {
     return { ok: false, embedding: [], reason: 'GEMINI_API_KEY_NOT_CONFIGURED' };
@@ -82,10 +110,14 @@ export async function generateEmbedding({ text = '', images = [] }) {
       return { ok: false, embedding: [], reason: 'EMPTY_EMBEDDING_INPUT' };
     }
 
-    const response = await ai.models.embedContent({
-      model: env.geminiEmbeddingModel,
-      contents,
-    });
+    const response = await withTimeout(
+      ai.models.embedContent({
+        model: env.geminiEmbeddingModel,
+        contents,
+      }),
+      timeoutMs,
+      'Gemini embedding request'
+    );
 
     const values = response?.embeddings?.[0]?.values || [];
     return {

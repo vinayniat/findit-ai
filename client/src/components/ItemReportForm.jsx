@@ -46,6 +46,7 @@ export function ItemReportForm({ mode = 'lost' }) {
 
   const [files, setFiles] = useState([]);
   const [previews, setPreviews] = useState([]);
+  const [directUploads, setDirectUploads] = useState({});
   const [aiAnalysis, setAiAnalysis] = useState(null);
   const [analyzing, setAnalyzing] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -86,9 +87,74 @@ export function ItemReportForm({ mode = 'lost' }) {
   };
 
   const removeImage = (index) => {
+    const removed = files[index];
     URL.revokeObjectURL(previews[index]?.url);
+    if (removed) {
+      const key = `${removed.name}-${removed.size}-${removed.lastModified}`;
+      setDirectUploads((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
     setFiles((prev) => prev.filter((_, i) => i !== index));
     setPreviews((prev) => prev.filter((_, i) => i !== index));
+  };
+
+  /**
+   * Uploads files directly to Cloudinary using a backend-signed request so
+   * multi-image payloads bypass Vercel's 4.5 MB serverless body limit.
+   * Falls back to null (multipart upload) when Cloudinary is not configured locally.
+   */
+  const uploadViaSignedCloudinary = async (targetFiles) => {
+    if (!targetFiles.length) return [];
+
+    const folder = isFound ? 'found-items' : 'lost-items';
+    let sig;
+    try {
+      sig = await api.getCloudinarySignature(folder);
+    } catch (err) {
+      if (err.status === 503) {
+        return null; // Local dev fallback without Cloudinary
+      }
+      throw err;
+    }
+
+    const updatedCache = { ...directUploads };
+    const uploadedMeta = [];
+
+    for (const file of targetFiles) {
+      const key = `${file.name}-${file.size}-${file.lastModified}`;
+      if (updatedCache[key]) {
+        uploadedMeta.push(updatedCache[key]);
+        continue;
+      }
+
+      const cloudForm = new FormData();
+      cloudForm.append('file', file);
+      cloudForm.append('api_key', sig.apiKey);
+      cloudForm.append('timestamp', String(sig.timestamp));
+      cloudForm.append('signature', sig.signature);
+      cloudForm.append('folder', sig.folder);
+
+      const resp = await fetch(sig.uploadUrl, { method: 'POST', body: cloudForm });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.secure_url || !data.public_id) {
+        throw new Error(data.error?.message || 'Direct image upload to Cloudinary failed.');
+      }
+
+      const meta = {
+        url: data.secure_url,
+        publicId: data.public_id,
+        mimeType: file.type,
+        size: file.size,
+      };
+      updatedCache[key] = meta;
+      uploadedMeta.push(meta);
+    }
+
+    setDirectUploads(updatedCache);
+    return uploadedMeta;
   };
 
   const handleAnalyzeWithGemini = async () => {
@@ -99,11 +165,20 @@ export function ItemReportForm({ mode = 'lost' }) {
     setError('');
     setAnalyzing(true);
     try {
-      const fd = new FormData();
-      files.forEach((f) => fd.append('images', f));
-      fd.append('hintText', `${form.itemName} ${form.description}`.trim());
+      const preUploaded = await uploadViaSignedCloudinary(files);
+      let res;
+      if (preUploaded) {
+        res = await api.analyzeImages({
+          preUploadedImages: preUploaded,
+          hintText: `${form.itemName} ${form.description}`.trim(),
+        });
+      } else {
+        const fd = new FormData();
+        files.forEach((f) => fd.append('images', f));
+        fd.append('hintText', `${form.itemName} ${form.description}`.trim());
+        res = await api.analyzeImages(fd);
+      }
 
-      const res = await api.analyzeImages(fd);
       const analysis = res.analysis;
       setAiAnalysis(analysis);
 
@@ -171,7 +246,14 @@ export function ItemReportForm({ mode = 'lost' }) {
         fd.append('aiAnalysisOverride', JSON.stringify(aiAnalysis));
       }
 
-      files.forEach((f) => fd.append('images', f));
+      const preUploaded = files.length > 0 ? await uploadViaSignedCloudinary(files) : [];
+      if (preUploaded) {
+        if (preUploaded.length > 0) {
+          fd.append('preUploadedImages', JSON.stringify(preUploaded));
+        }
+      } else {
+        files.forEach((f) => fd.append('images', f));
+      }
 
       const res = isFound ? await api.createFoundItem(fd) : await api.createLostItem(fd);
       setSubmissionResult(res);

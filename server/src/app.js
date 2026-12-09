@@ -20,6 +20,25 @@ import { LOCAL_UPLOADS_DIR } from './services/storageService.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const clientDistPath = path.resolve(__dirname, '../../client/dist');
+const isVercelRuntime = () => process.env.VERCEL === '1' || Boolean(process.env.VERCEL_ENV);
+
+function getAllowedCorsOrigins() {
+  const origins = env.clientOrigin
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
+
+  for (const hostVar of [
+    process.env.VERCEL_URL,
+    process.env.VERCEL_BRANCH_URL,
+    process.env.VERCEL_PROJECT_PRODUCTION_URL,
+  ]) {
+    if (hostVar) {
+      origins.push(hostVar.startsWith('http') ? hostVar : `https://${hostVar}`);
+    }
+  }
+  return Array.from(new Set(origins));
+}
 
 export function createApp() {
   const app = express();
@@ -33,10 +52,7 @@ export function createApp() {
     })
   );
 
-  const allowedOrigins = env.clientOrigin
-    .split(',')
-    .map((o) => o.trim())
-    .filter(Boolean);
+  const allowedOrigins = getAllowedCorsOrigins();
 
   app.use(
     cors({
@@ -82,8 +98,10 @@ export function createApp() {
     });
   });
 
-  fs.mkdirSync(LOCAL_UPLOADS_DIR, { recursive: true });
-  app.use('/uploads', express.static(LOCAL_UPLOADS_DIR));
+  if (!isVercelRuntime()) {
+    fs.mkdirSync(LOCAL_UPLOADS_DIR, { recursive: true });
+    app.use('/uploads', express.static(LOCAL_UPLOADS_DIR));
+  }
 
   app.use('/api', apiLimiter);
   app.use('/api/auth', authRoutes);
@@ -95,8 +113,8 @@ export function createApp() {
   app.use('/api/admin', adminRoutes);
   app.use('/api/analytics', analyticsRoutes);
 
-  // Serve built Vite frontend in production or when client/dist exists
-  if (fs.existsSync(clientDistPath)) {
+  // Serve built Vite frontend in non-Vercel production or when client/dist exists locally
+  if (!isVercelRuntime() && fs.existsSync(clientDistPath)) {
     app.use(express.static(clientDistPath));
     app.get('*', (req, res, next) => {
       if (req.path.startsWith('/api') || req.path === '/health' || req.path.startsWith('/uploads')) {

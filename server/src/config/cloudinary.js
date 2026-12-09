@@ -152,4 +152,41 @@ export async function uploadBufferToCloudinary(
   throw safeErr;
 }
 
+/**
+ * Generates a short-lived signed upload payload so browsers can upload images
+ * directly to Cloudinary without exceeding Vercel's 4.5 MB serverless body limit.
+ * Never exposes CLOUDINARY_API_SECRET.
+ */
+export function generateCloudinaryUploadSignature({ folder = 'lost-items' } = {}) {
+  if (!isCloudinaryConfigured()) {
+    const err = new Error('Cloudinary is not configured.');
+    err.statusCode = 503;
+    throw err;
+  }
+
+  syncCloudinaryConfig();
+
+  const allowedFolder = folder === 'found-items' ? 'findit-ai/found-items' : 'findit-ai/lost-items';
+  const timestamp = Math.round(Date.now() / 1000);
+  const paramsToSign = {
+    folder: allowedFolder,
+    timestamp,
+  };
+
+  const signature = cloudinary.utils.api_sign_request(
+    paramsToSign,
+    process.env.CLOUDINARY_API_SECRET.trim()
+  );
+
+  const cloudName = process.env.CLOUDINARY_CLOUD_NAME.trim();
+  return {
+    timestamp,
+    signature,
+    apiKey: process.env.CLOUDINARY_API_KEY.trim(),
+    cloudName,
+    folder: allowedFolder,
+    uploadUrl: `https://api.cloudinary.com/v1_1/${cloudName}/image/upload`,
+  };
+}
+
 export default cloudinary;

@@ -3,48 +3,67 @@ import { env } from './env.js';
 import { startEmbeddedMongo } from '../utils/embeddedMongo.js';
 
 let fallbackServer = null;
+let connectionPromise = null;
 let connectionState = {
   mode: 'disconnected',
   uri: '',
 };
 
 /**
- * Connects Mongoose to MongoDB Atlas if configured, or starts a fast
- * in-memory MongoDB wire-protocol server in non-production / explicit fallback mode
- * so real Mongoose schemas, projections, populate, and aggregations execute cleanly.
+ * Connects Mongoose to MongoDB Atlas using a cached connection promise
+ * so serverless cold starts and warm invocations safely reuse a single pool.
+ * Falls back to embedded MongoDB only in local non-serverless development/tests.
  */
 export async function connectDatabase() {
-  if (mongoose.connection.readyState === 1) {
+  if (mongoose.connection.readyState === 1 && connectionState.mode !== 'disconnected') {
     return connectionState;
   }
 
-  let uri = env.mongodbUri;
-  let mode = 'atlas';
-  const forceMemory =
-    process.env.USE_IN_MEMORY_DB === 'true' ||
-    process.env.VITEST === 'true' ||
-    env.useInMemoryDb;
-
-  if (!uri || forceMemory) {
-    if (env.nodeEnv === 'production' && !forceMemory) {
-      throw new Error('MONGODB_URI is required in production environment.');
-    }
-    fallbackServer = await startEmbeddedMongo();
-    uri = fallbackServer.uri;
-    mode = 'memory';
+  if (connectionPromise) {
+    return connectionPromise;
   }
 
-  mongoose.set('strictQuery', true);
-  await mongoose.connect(uri, {
-    serverSelectionTimeoutMS: 10000,
-    directConnection: mode === 'memory',
+  connectionPromise = (async () => {
+    const isVercel = process.env.VERCEL === '1' || Boolean(process.env.VERCEL_ENV);
+    const forceMemory =
+      !isVercel &&
+      (process.env.USE_IN_MEMORY_DB === 'true' ||
+        process.env.VITEST === 'true' ||
+        env.useInMemoryDb);
+
+    let uri = env.mongodbUri;
+    let mode = 'atlas';
+
+    if (!uri || forceMemory) {
+      if ((env.nodeEnv === 'production' || isVercel) && !forceMemory) {
+        throw new Error('MONGODB_URI is required in production and Vercel environments.');
+      }
+      fallbackServer = await startEmbeddedMongo();
+      uri = fallbackServer.uri;
+      mode = 'memory';
+    }
+
+    mongoose.set('strictQuery', true);
+    await mongoose.connect(uri, {
+      maxPoolSize: isVercel ? 5 : 10,
+      minPoolSize: 0,
+      serverSelectionTimeoutMS: isVercel ? 5000 : 10000,
+      socketTimeoutMS: 45000,
+      directConnection: mode === 'memory',
+    });
+
+    connectionState = { mode, uri: mode === 'atlas' ? 'mongodb+srv://***' : uri };
+    return connectionState;
+  })().catch((err) => {
+    connectionPromise = null;
+    throw err;
   });
 
-  connectionState = { mode, uri: mode === 'atlas' ? 'mongodb+srv://***' : uri };
-  return connectionState;
+  return connectionPromise;
 }
 
 export async function disconnectDatabase() {
+  connectionPromise = null;
   if (mongoose.connection.readyState !== 0) {
     await mongoose.disconnect();
   }
